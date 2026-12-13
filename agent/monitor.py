@@ -1,0 +1,274 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlencode
+
+import requests
+from google import genai
+from google.genai import types
+from playwright.sync_api import sync_playwright
+
+BASE_URL = "https://exam.sanand.workers.dev"
+QUESTION_ID = "q-night-chart-server"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+POLL_INTERVAL_SECONDS = 30
+MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "3300"))
+
+
+def get_env_required(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return val
+
+
+def check_status(email: str, quiz_sign: str) -> dict:
+    resp = requests.get(
+        f"{BASE_URL}/night-chart-status",
+        params={"email": email, "quizSign": quiz_sign, "questionId": QUESTION_ID},
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-store"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
+    """Open the interactive chart in headless Chromium, hover to trigger tooltips, and capture DOM/JS + screenshot."""
+    evidence = {
+        "page_text": "",
+        "chart_data_dump": {},
+        "tooltip_samples": [],
+        "svg_text": [],
+    }
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent=USER_AGENT)
+        page = context.new_page()
+
+        # Check if endpoint returns JSON wrapper or direct HTML/image
+        resp = page.goto(chart_url, wait_until="networkidle", timeout=45000)
+        content_type = (resp.headers.get("content-type") or "").lower() if resp else ""
+
+        if "application/json" in content_type:
+            try:
+                payload = resp.json()
+                evidence["raw_json"] = payload
+                target = payload.get("url") or payload.get("launch_url") or payload.get("chart_url")
+                if target:
+                    if target.startswith("/"):
+                        target = f"{BASE_URL}{target}"
+                    page.goto(target, wait_until="networkidle", timeout=45000)
+            except Exception as exc:
+                evidence["json_parse_error"] = str(exc)
+
+        page.wait_for_timeout(3000)
+        page.screenshot(path=str(screenshot_path), full_page=True)
+
+        evidence["page_text"] = page.evaluate("() => document.body ? document.body.innerText : ''")
+        evidence["svg_text"] = page.evaluate(
+            """() => Array.from(document.querySelectorAll('svg text, svg title'))
+                .map(el => el.textContent.trim()).filter(Boolean)"""
+        )
+
+        # Try extracting data from common JS charting libraries if exposed
+        evidence["chart_data_dump"] = page.evaluate(
+            """() => {
+                const out = {};
+                try {
+                    if (window.Chart && window.Chart.instances) {
+                        const inst = Object.values(window.Chart.instances);
+                        out.chartjs = inst.map(c => c.data);
+                    }
+                } catch {}
+                try {
+                    const plotlyEls = document.querySelectorAll('.js-plotly-plot');
+                    if (plotlyEls.length) {
+                        out.plotly = Array.from(plotlyEls).map(el => ({ data: el.data, layout: el.layout }));
+                    }
+                } catch {}
+                try {
+                    if (window.Highcharts && window.Highcharts.charts) {
+                        out.highcharts = window.Highcharts.charts.filter(Boolean).map(c => ({
+                            series: c.series.map(s => ({ name: s.name, data: s.data.map(p => ({ name: p.name, category: p.category, x: p.x, y: p.y })) }))
+                        }));
+                    }
+                } catch {}
+                try {
+                    const scripts = Array.from(document.querySelectorAll('script:not([src])'))
+                        .map(s => s.textContent).filter(t => t && t.length < 50000);
+                    out.inline_scripts = scripts;
+                } catch {}
+                return out;
+            }"""
+        )
+
+        # Hover across canvas/svg elements to capture dynamic tooltips
+        box = page.evaluate(
+            """() => {
+                const el = document.querySelector('canvas, svg, #chart, .chart');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { x: r.left, y: r.top, w: r.width, h: r.height };
+            }"""
+        )
+        if box and box["w"] > 20 and box["h"] > 20:
+            seen = set()
+            steps = 30
+            for i in range(steps + 1):
+                hx = box["x"] + (box["w"] * i) / steps
+                hy = box["y"] + box["h"] * 0.5
+                page.mouse.move(hx, hy)
+                page.wait_for_timeout(80)
+                tip = page.evaluate(
+                    """() => {
+                        const els = document.querySelectorAll('[role="tooltip"], .tooltip, .chartjs-tooltip, #tooltip, [class*="tooltip"]');
+                        return Array.from(els).map(e => e.innerText.trim()).filter(Boolean).join(' | ');
+                    }"""
+                )
+                if tip and tip not in seen:
+                    seen.add(tip)
+                    evidence["tooltip_samples"].append(tip)
+
+        browser.close()
+    return evidence
+
+
+def extract_report_with_gemini(api_key: str, screenshot_path: Path, evidence: dict) -> dict:
+    client = genai.Client(api_key=api_key)
+    image_bytes = screenshot_path.read_bytes()
+
+    prompt = (
+        "You are extracting exact revenue data from an interactive chart for an automated grading task.\n"
+        "Return ONLY a JSON object with this exact schema:\n"
+        '{"assignment": "<the assignment ID shown on the chart>", "values": {"D01": 12345, "D02": 67890}}\n\n'
+        "Rules:\n"
+        "1. `assignment` must match the exact ID shown on the chart/page.\n"
+        "2. `values` must map every date code (e.g., D01, D02, ...) to its exact whole-dollar integer revenue.\n"
+        "3. Do NOT include any emails, tokens, or extra keys.\n"
+        "4. Use the attached chart screenshot AND the DOM/JS/tooltip evidence below to ensure 100% exact integer accuracy.\n\n"
+        f"DOM/JS/Tooltip Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:40000]}"
+    )
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0,
+        ),
+    )
+
+    data = json.loads(response.text)
+    if not isinstance(data, dict) or "assignment" not in data or "values" not in data:
+        raise ValueError(f"Invalid Gemini output structure: {data}")
+
+    cleaned_values = {str(k): int(round(float(v))) for k, v in data["values"].items()}
+    return {"assignment": str(data["assignment"]).strip(), "values": cleaned_values}
+
+
+def write_and_push_artifacts(report: dict, repo_slug: str) -> str:
+    root = Path(__file__).resolve().parent.parent
+
+    (root / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (root / "README.md").write_text(
+        "# TDS GA6 - Night Chart Report\n\n"
+        "Automated extraction of interactive chart revenue data.\n"
+        "See `report.json` for extracted values and `extract.txt` for the extraction method.\n",
+        encoding="utf-8",
+    )
+    (root / "extract.txt").write_text(
+        "Extraction Method:\n"
+        "1. Polled the GA6 night-chart-status endpoint every 30 seconds.\n"
+        "2. Once active, opened the interactive chart in headless Chromium via Playwright.\n"
+        "3. Captured chart DOM/JS data, hover tooltips across the chart canvas/SVG, and a full-page screenshot.\n"
+        "4. Used Gemini (gemini-2.5-flash) structured JSON extraction to parse the assignment ID and whole-dollar revenue values.\n"
+        "5. Published report.json, README.md, and extract.txt in a single commit and submitted the commit permalink.\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(["git", "config", "user.name", "github-actions[bot]"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=root, check=True)
+    subprocess.run(["git", "add", "report.json", "README.md", "extract.txt"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-m", "Submit night chart report"], cwd=root, check=True)
+    subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=root, check=True)
+
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode("utf-8").strip()
+    return f"https://github.com/{repo_slug}/blob/{sha}/report.json"
+
+
+def submit_permalink(email: str, quiz_sign: str, permalink: str) -> dict:
+    resp = requests.post(
+        f"{BASE_URL}/night-chart-submit",
+        json={"email": email, "quizSign": quiz_sign, "url": permalink},
+        headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"},
+        timeout=30,
+    )
+    data = resp.json()
+    if not resp.ok:
+        raise RuntimeError(f"Submission failed ({resp.status_code}): {data}")
+    return data
+
+
+def main() -> int:
+    email = get_env_required("STUDENT_EMAIL")
+    quiz_sign = get_env_required("QUIZ_SIGN")
+    gemini_api_key = get_env_required("GEMINI_API_KEY")
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "24f2007761-cyber/tds-ga6").strip()
+
+    start = time.time()
+    print(f"Starting night-chart monitor for {repo_slug} (max {MAX_RUNTIME_SECONDS}s)...")
+
+    while True:
+        try:
+            status = check_status(email, quiz_sign)
+            score = status.get("score", 0)
+            active = bool(status.get("active", False))
+            print(f"[{time.strftime('%H:%M:%S UTC', time.gmtime())}] active={active}, score={score}")
+
+            if score >= 1:
+                print("Best score is already 1! Nothing left to do.")
+                return 0
+
+            if active:
+                qs = urlencode({"email": email, "quizSign": quiz_sign, "questionId": QUESTION_ID})
+                chart_url = f"{BASE_URL}/questionData?{qs}"
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    screenshot_path = Path(tmpdir) / "chart.png"
+                    evidence = collect_chart_evidence(chart_url, screenshot_path)
+                    report = extract_report_with_gemini(gemini_api_key, screenshot_path, evidence)
+
+                print(f"Extracted report: {json.dumps(report)}")
+                permalink = write_and_push_artifacts(report, repo_slug)
+                print(f"Pushed commit permalink: {permalink}")
+
+                time.sleep(4)
+                result = submit_permalink(email, quiz_sign, permalink)
+                print(f"Submission result: {json.dumps(result)}")
+                if result.get("score", 0) >= 1:
+                    print("Full marks achieved!")
+                    return 0
+        except Exception as exc:
+            print(f"Error during check/submit cycle: {exc}", file=sys.stderr)
+
+        elapsed = time.time() - start
+        if elapsed + POLL_INTERVAL_SECONDS >= MAX_RUNTIME_SECONDS:
+            print("Reached max runtime window; exiting cleanly for next scheduled run.")
+            return 0
+
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
