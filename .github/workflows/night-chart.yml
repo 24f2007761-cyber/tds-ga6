@@ -3,7 +3,7 @@ name: GA6 Night Chart Monitor
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '17 */4 * * *'
 
 permissions:
   contents: write
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 58
+    timeout-minutes: 355
 
     steps:
       - name: Checkout repository
@@ -39,5 +39,5 @@ jobs:
           STUDENT_EMAIL: ${{ secrets.STUDENT_EMAIL }}
           QUIZ_SIGN: ${{ secrets.QUIZ_SIGN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MAX_RUNTIME_SECONDS: '3300'
+          MAX_RUNTIME_SECONDS: '19800'
         run: python -u agent/monitor.py
