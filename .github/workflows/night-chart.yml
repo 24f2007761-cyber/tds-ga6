@@ -7,10 +7,11 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: night-chart-monitor
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   monitor:
@@ -35,9 +36,21 @@ jobs:
           playwright install chromium
 
       - name: Run 30s polling monitor
+        id: monitor
         env:
           STUDENT_EMAIL: ${{ secrets.STUDENT_EMAIL }}
           QUIZ_SIGN: ${{ secrets.QUIZ_SIGN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MAX_RUNTIME_SECONDS: '19800'
         run: python -u agent/monitor.py
+
+      - name: Chain next run until Dec 21 or solved
+        if: steps.monitor.outputs.continue == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/night-chart.yml/dispatches" \
+            -d '{"ref":"main"}'

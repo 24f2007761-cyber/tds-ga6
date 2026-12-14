@@ -221,6 +221,13 @@ def submit_permalink(email: str, quiz_sign: str, permalink: str) -> dict:
     return data
 
 
+def set_github_output(name: str, value: str) -> None:
+    out_path = os.environ.get("GITHUB_OUTPUT")
+    if out_path:
+        with open(out_path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
 def main() -> int:
     email = get_env_required("STUDENT_EMAIL")
     quiz_sign = get_env_required("QUIZ_SIGN")
@@ -239,6 +246,7 @@ def main() -> int:
 
             if score >= 1:
                 print("Best score is already 1! Nothing left to do.")
+                set_github_output("continue", "false")
                 return 0
 
             if active:
@@ -258,13 +266,17 @@ def main() -> int:
                 print(f"Submission result: {json.dumps(result)}")
                 if result.get("score", 0) >= 1:
                     print("Full marks achieved!")
+                    set_github_output("continue", "false")
                     return 0
         except Exception as exc:
             print(f"Error during check/submit cycle: {exc}", file=sys.stderr)
 
         elapsed = time.time() - start
         if elapsed + POLL_INTERVAL_SECONDS >= MAX_RUNTIME_SECONDS:
-            print("Reached max runtime window; exiting cleanly for next scheduled run.")
+            utc_date = time.strftime("%Y-%m-%d", time.gmtime())
+            should_continue = "true" if utc_date <= "2026-12-21" else "false"
+            print(f"Reached max runtime window (date={utc_date}, continue={should_continue}); exiting cleanly.")
+            set_github_output("continue", should_continue)
             return 0
 
         time.sleep(POLL_INTERVAL_SECONDS)
