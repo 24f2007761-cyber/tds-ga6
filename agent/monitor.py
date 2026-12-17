@@ -142,6 +142,15 @@ def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
     return evidence
 
 
+MODEL_CANDIDATES = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
+
+
 def extract_report_with_gemini(api_key: str, screenshot_path: Path, evidence: dict) -> dict:
     client = genai.Client(api_key=api_key)
     image_bytes = screenshot_path.read_bytes()
@@ -158,19 +167,35 @@ def extract_report_with_gemini(api_key: str, screenshot_path: Path, evidence: di
         f"DOM/JS/Tooltip Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:40000]}"
     )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.0,
-        ),
-    )
+    last_err = None
+    response = None
+    for model_name in MODEL_CANDIDATES:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+            print(f"Extracted using model: {model_name}")
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"Model {model_name} failed: {exc}", file=sys.stderr)
 
-    data = json.loads(response.text)
+    if response is None:
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+
+    raw_text = (response.text or "").strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+    data = json.loads(raw_text)
     if not isinstance(data, dict) or "assignment" not in data or "values" not in data:
         raise ValueError(f"Invalid Gemini output structure: {data}")
 
