@@ -84,9 +84,18 @@ def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
             """() => {
                 const out = {};
                 try {
-                    if (window.Chart && window.Chart.instances) {
-                        const inst = Object.values(window.Chart.instances);
-                        out.chartjs = inst.map(c => c.data);
+                    if (window.Chart) {
+                        const canvases = Array.from(document.querySelectorAll('canvas'));
+                        const byCanvas = canvases.map(c => window.Chart.getChart ? window.Chart.getChart(c) : null).filter(Boolean);
+                        const byInst = window.Chart.instances ? Object.values(window.Chart.instances) : [];
+                        const allCharts = byCanvas.length ? byCanvas : byInst;
+                        if (allCharts.length) out.chartjs = allCharts.map(c => c.data);
+                    }
+                } catch {}
+                try {
+                    if (window.echarts) {
+                        const els = Array.from(document.querySelectorAll('div, canvas')).map(el => window.echarts.getInstanceByDom(el)).filter(Boolean);
+                        if (els.length) out.echarts = els.map(c => c.getOption());
                     }
                 } catch {}
                 try {
@@ -122,21 +131,22 @@ def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
         )
         if box and box["w"] > 20 and box["h"] > 20:
             seen = set()
-            steps = 30
-            for i in range(steps + 1):
-                hx = box["x"] + (box["w"] * i) / steps
-                hy = box["y"] + box["h"] * 0.5
-                page.mouse.move(hx, hy)
-                page.wait_for_timeout(80)
-                tip = page.evaluate(
-                    """() => {
-                        const els = document.querySelectorAll('[role="tooltip"], .tooltip, .chartjs-tooltip, #tooltip, [class*="tooltip"]');
-                        return Array.from(els).map(e => e.innerText.trim()).filter(Boolean).join(' | ');
-                    }"""
-                )
-                if tip and tip not in seen:
-                    seen.add(tip)
-                    evidence["tooltip_samples"].append(tip)
+            steps = 25
+            for y_frac in (0.25, 0.45, 0.65, 0.8):
+                hy = box["y"] + box["h"] * y_frac
+                for i in range(steps + 1):
+                    hx = box["x"] + (box["w"] * i) / steps
+                    page.mouse.move(hx, hy)
+                    page.wait_for_timeout(40)
+                    tip = page.evaluate(
+                        """() => {
+                            const els = document.querySelectorAll('[role="tooltip"], .tooltip, .chartjs-tooltip, #tooltip, [class*="tooltip"]');
+                            return Array.from(els).map(e => e.innerText.trim()).filter(Boolean).join(' | ');
+                        }"""
+                    )
+                    if tip and tip not in seen:
+                        seen.add(tip)
+                        evidence["tooltip_samples"].append(tip)
 
         browser.close()
     return evidence
@@ -226,8 +236,10 @@ def write_and_push_artifacts(report: dict, repo_slug: str) -> str:
     subprocess.run(["git", "config", "user.name", "github-actions[bot]"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=root, check=True)
     subprocess.run(["git", "add", "report.json", "README.md", "extract.txt"], cwd=root, check=True)
-    subprocess.run(["git", "commit", "-m", "Submit night chart report"], cwd=root, check=True)
-    subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=root, check=True)
+    has_changes = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root).returncode != 0
+    if has_changes:
+        subprocess.run(["git", "commit", "-m", "Submit night chart report"], cwd=root, check=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=root, check=True)
 
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode("utf-8").strip()
     return f"https://github.com/{repo_slug}/blob/{sha}/report.json"
