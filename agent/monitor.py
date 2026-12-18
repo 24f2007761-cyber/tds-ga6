@@ -164,13 +164,13 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
             seen_tips = set()
             base_bytes = base_path.read_bytes()
             last_shot_bytes = base_bytes
-            steps = 24
-            for y_frac in (0.7, 0.45):
+            steps = 28
+            for y_frac in (0.85, 0.65, 0.45, 0.25):
                 hy = box["y"] + box["h"] * y_frac
                 for i in range(steps + 1):
                     hx = box["x"] + (box["w"] * (i + 0.5)) / (steps + 1)
                     page.mouse.move(hx, hy)
-                    page.wait_for_timeout(80)
+                    page.wait_for_timeout(60)
                     cur_text = page.evaluate("() => document.body ? document.body.innerText : ''")
                     if cur_text != base_text:
                         diff_lines = [line for line in cur_text.splitlines() if line and line not in base_text]
@@ -178,7 +178,7 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
                         if tip_str and tip_str not in seen_tips:
                             seen_tips.add(tip_str)
                             evidence["tooltip_samples"].append(tip_str)
-                    if len(hover_screenshots) < 16:
+                    if len(hover_screenshots) < 32:
                         shot_path = screenshot_dir / f"hover_{len(hover_screenshots)}.png"
                         shot_bytes = page.screenshot(path=str(shot_path))
                         if shot_bytes != last_shot_bytes and shot_bytes != base_bytes:
@@ -186,6 +186,15 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
                             hover_screenshots.append(shot_path)
                         else:
                             shot_path.unlink(missing_ok=True)
+
+        # Include stripped HTML snippet in case values are embedded in SVG/DOM attributes
+        evidence["html_snippet"] = page.evaluate(
+            """() => {
+                const clone = document.documentElement.cloneNode(true);
+                clone.querySelectorAll('style').forEach(s => s.remove());
+                return clone.outerHTML.slice(0, 25000);
+            }"""
+        )
 
         browser.close()
     print(
@@ -205,9 +214,25 @@ MODEL_CANDIDATES = [
 ]
 
 
-def extract_report_with_gemini(api_key: str, screenshots: list[Path], evidence: dict) -> dict:
+def discover_fallback_models(client: genai.Client) -> list[str]:
+    try:
+        names = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            short = name.removeprefix("models/")
+            if "gemini" in short and ("flash" in short or "pro" in short) and short not in MODEL_CANDIDATES:
+                names.append(short)
+        return names[:5]
+    except Exception:
+        return []
+
+
+def extract_report_with_gemini(
+    api_key: str, screenshots: list[Path], evidence: dict, last_feedback: str = ""
+) -> dict:
     client = genai.Client(api_key=api_key)
 
+    feedback_note = f"\nPrevious attempt feedback (fix these errors!): {last_feedback}\n" if last_feedback else ""
     prompt = (
         "You are extracting EXACT whole-dollar revenue data from an interactive chart for an automated grading task.\n"
         "Return ONLY a JSON object with this exact schema:\n"
@@ -215,9 +240,10 @@ def extract_report_with_gemini(api_key: str, screenshots: list[Path], evidence: 
         "Rules:\n"
         "1. `assignment` must match the exact ID shown on the chart/page.\n"
         "2. `values` must map every date code (e.g., D01, D02, ...) to its EXACT whole-dollar integer revenue.\n"
-        "3. Do NOT guess or round values if exact numbers appear in the hover tooltip screenshots, DOM/SVG text, or network/script data.\n"
-        "4. Do NOT include any emails, tokens, or extra keys.\n\n"
-        f"DOM/JS/Tooltip/Network Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:45000]}"
+        "3. Do NOT guess or round values if exact numbers appear in the hover tooltip screenshots, DOM/SVG text, HTML, or network/script data.\n"
+        "4. Do NOT include any emails, tokens, or extra keys.\n"
+        f"{feedback_note}\n"
+        f"DOM/JS/Tooltip/Network Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:60000]}"
     )
 
     contents = [types.Part.from_bytes(data=p.read_bytes(), mime_type="image/png") for p in screenshots]
@@ -240,6 +266,23 @@ def extract_report_with_gemini(api_key: str, screenshots: list[Path], evidence: 
         except Exception as exc:
             last_err = exc
             print(f"Model {model_name} failed: {exc}", file=sys.stderr)
+
+    if response is None:
+        for model_name in discover_fallback_models(client):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    ),
+                )
+                print(f"Extracted using discovered model: {model_name}")
+                break
+            except Exception as exc:
+                last_err = exc
+                print(f"Discovered model {model_name} failed: {exc}", file=sys.stderr)
 
     if response is None:
         raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
@@ -317,6 +360,7 @@ def main() -> int:
     start = time.time()
     attempts_this_window = 0
     window_locked = False
+    last_feedback = ""
     print(f"Starting night-chart monitor for {repo_slug} (max {MAX_RUNTIME_SECONDS}s)...")
 
     while True:
@@ -334,6 +378,7 @@ def main() -> int:
             if not active:
                 attempts_this_window = 0
                 window_locked = False
+                last_feedback = ""
 
             if active and not window_locked and attempts_this_window < 5:
                 attempts_this_window += 1
@@ -341,7 +386,7 @@ def main() -> int:
                 chart_url = f"{BASE_URL}/questionData?{qs}"
                 with tempfile.TemporaryDirectory() as tmpdir:
                     evidence, screenshots = collect_chart_evidence(chart_url, Path(tmpdir))
-                    report = extract_report_with_gemini(gemini_api_key, screenshots, evidence)
+                    report = extract_report_with_gemini(gemini_api_key, screenshots, evidence, last_feedback)
 
                 print(f"Extracted report (attempt {attempts_this_window}): {json.dumps(report)}")
                 permalink = write_and_push_artifacts(report, repo_slug)
@@ -350,6 +395,7 @@ def main() -> int:
                 time.sleep(4)
                 result = submit_permalink(email, quiz_sign, permalink)
                 print(f"Submission result: {json.dumps(result)}")
+                last_feedback = json.dumps(result)
                 if result.get("score", 0) >= 1:
                     print("Full marks achieved!")
                     set_github_output("continue", "false")
