@@ -40,19 +40,37 @@ def check_status(email: str, quiz_sign: str) -> dict:
     return resp.json()
 
 
-def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
-    """Open the interactive chart in headless Chromium, hover to trigger tooltips, and capture DOM/JS + screenshot."""
+def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, list[Path]]:
+    """Open the interactive chart in headless Chromium, capture network/DOM/SVG/tooltips and hover screenshots."""
     evidence = {
         "page_text": "",
+        "network_json": [],
         "chart_data_dump": {},
         "tooltip_samples": [],
         "svg_text": [],
+        "svg_aria_titles": [],
     }
+    hover_screenshots: list[Path] = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent=USER_AGENT)
         page = context.new_page()
+
+        def on_response(r):
+            try:
+                ct = (r.headers.get("content-type") or "").lower()
+                url = r.url
+                if any(cdn in url for cdn in ("cdn.jsdelivr.net", "cdnjs.cloudflare.com", "unpkg.com")):
+                    return
+                if "application/json" in ct or "text/csv" in ct or "questionData" in url:
+                    body = r.text()
+                    if body and len(body) < 100000:
+                        evidence["network_json"].append({"url": url[:200], "body": body[:20000]})
+            except Exception:
+                pass
+
+        page.on("response", on_response)
 
         # Check if endpoint returns JSON wrapper or direct HTML/image
         resp = page.goto(chart_url, wait_until="networkidle", timeout=45000)
@@ -71,12 +89,25 @@ def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
                 evidence["json_parse_error"] = str(exc)
 
         page.wait_for_timeout(3000)
-        page.screenshot(path=str(screenshot_path), full_page=True)
+        base_path = screenshot_dir / "chart_base.png"
+        page.screenshot(path=str(base_path), full_page=True)
+        hover_screenshots.append(base_path)
 
-        evidence["page_text"] = page.evaluate("() => document.body ? document.body.innerText : ''")
+        base_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+        evidence["page_text"] = base_text
         evidence["svg_text"] = page.evaluate(
             """() => Array.from(document.querySelectorAll('svg text, svg title'))
                 .map(el => el.textContent.trim()).filter(Boolean)"""
+        )
+        evidence["svg_aria_titles"] = page.evaluate(
+            """() => Array.from(document.querySelectorAll('[aria-label], [data-value], [data-y], title'))
+                .map(el => ({
+                    tag: el.tagName,
+                    aria: el.getAttribute('aria-label'),
+                    val: el.getAttribute('data-value') || el.getAttribute('data-y'),
+                    text: (el.textContent || '').trim().slice(0, 100)
+                }))
+                .filter(x => x.aria || x.val || x.text).slice(0, 100)"""
         )
 
         # Try extracting data from common JS charting libraries if exposed
@@ -130,52 +161,67 @@ def collect_chart_evidence(chart_url: str, screenshot_path: Path) -> dict:
             }"""
         )
         if box and box["w"] > 20 and box["h"] > 20:
-            seen = set()
-            steps = 25
-            for y_frac in (0.25, 0.45, 0.65, 0.8):
+            seen_tips = set()
+            base_bytes = base_path.read_bytes()
+            last_shot_bytes = base_bytes
+            steps = 24
+            for y_frac in (0.7, 0.45):
                 hy = box["y"] + box["h"] * y_frac
                 for i in range(steps + 1):
-                    hx = box["x"] + (box["w"] * i) / steps
+                    hx = box["x"] + (box["w"] * (i + 0.5)) / (steps + 1)
                     page.mouse.move(hx, hy)
-                    page.wait_for_timeout(40)
-                    tip = page.evaluate(
-                        """() => {
-                            const els = document.querySelectorAll('[role="tooltip"], .tooltip, .chartjs-tooltip, #tooltip, [class*="tooltip"]');
-                            return Array.from(els).map(e => e.innerText.trim()).filter(Boolean).join(' | ');
-                        }"""
-                    )
-                    if tip and tip not in seen:
-                        seen.add(tip)
-                        evidence["tooltip_samples"].append(tip)
+                    page.wait_for_timeout(80)
+                    cur_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                    if cur_text != base_text:
+                        diff_lines = [line for line in cur_text.splitlines() if line and line not in base_text]
+                        tip_str = " | ".join(diff_lines[:5])
+                        if tip_str and tip_str not in seen_tips:
+                            seen_tips.add(tip_str)
+                            evidence["tooltip_samples"].append(tip_str)
+                    if len(hover_screenshots) < 16:
+                        shot_path = screenshot_dir / f"hover_{len(hover_screenshots)}.png"
+                        shot_bytes = page.screenshot(path=str(shot_path))
+                        if shot_bytes != last_shot_bytes and shot_bytes != base_bytes:
+                            last_shot_bytes = shot_bytes
+                            hover_screenshots.append(shot_path)
+                        else:
+                            shot_path.unlink(missing_ok=True)
 
         browser.close()
-    return evidence
+    print(
+        f"Evidence summary: network_json={len(evidence['network_json'])}, "
+        f"svg_text={len(evidence['svg_text'])}, tooltips={len(evidence['tooltip_samples'])}, "
+        f"screenshots={len(hover_screenshots)}"
+    )
+    return evidence, hover_screenshots
 
 
 MODEL_CANDIDATES = [
-    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
 ]
 
 
-def extract_report_with_gemini(api_key: str, screenshot_path: Path, evidence: dict) -> dict:
+def extract_report_with_gemini(api_key: str, screenshots: list[Path], evidence: dict) -> dict:
     client = genai.Client(api_key=api_key)
-    image_bytes = screenshot_path.read_bytes()
 
     prompt = (
-        "You are extracting exact revenue data from an interactive chart for an automated grading task.\n"
+        "You are extracting EXACT whole-dollar revenue data from an interactive chart for an automated grading task.\n"
         "Return ONLY a JSON object with this exact schema:\n"
         '{"assignment": "<the assignment ID shown on the chart>", "values": {"D01": 12345, "D02": 67890}}\n\n'
         "Rules:\n"
         "1. `assignment` must match the exact ID shown on the chart/page.\n"
-        "2. `values` must map every date code (e.g., D01, D02, ...) to its exact whole-dollar integer revenue.\n"
-        "3. Do NOT include any emails, tokens, or extra keys.\n"
-        "4. Use the attached chart screenshot AND the DOM/JS/tooltip evidence below to ensure 100% exact integer accuracy.\n\n"
-        f"DOM/JS/Tooltip Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:40000]}"
+        "2. `values` must map every date code (e.g., D01, D02, ...) to its EXACT whole-dollar integer revenue.\n"
+        "3. Do NOT guess or round values if exact numbers appear in the hover tooltip screenshots, DOM/SVG text, or network/script data.\n"
+        "4. Do NOT include any emails, tokens, or extra keys.\n\n"
+        f"DOM/JS/Tooltip/Network Evidence:\n{json.dumps(evidence, ensure_ascii=False)[:45000]}"
     )
+
+    contents = [types.Part.from_bytes(data=p.read_bytes(), mime_type="image/png") for p in screenshots]
+    contents.append(prompt)
 
     last_err = None
     response = None
@@ -183,10 +229,7 @@ def extract_report_with_gemini(api_key: str, screenshot_path: Path, evidence: di
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
-                    prompt,
-                ],
+                contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.0,
@@ -272,6 +315,8 @@ def main() -> int:
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "24f2007761-cyber/tds-ga6").strip()
 
     start = time.time()
+    attempts_this_window = 0
+    window_locked = False
     print(f"Starting night-chart monitor for {repo_slug} (max {MAX_RUNTIME_SECONDS}s)...")
 
     while True:
@@ -286,15 +331,19 @@ def main() -> int:
                 set_github_output("continue", "false")
                 return 0
 
-            if active:
+            if not active:
+                attempts_this_window = 0
+                window_locked = False
+
+            if active and not window_locked and attempts_this_window < 5:
+                attempts_this_window += 1
                 qs = urlencode({"email": email, "quizSign": quiz_sign, "questionId": QUESTION_ID})
                 chart_url = f"{BASE_URL}/questionData?{qs}"
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    screenshot_path = Path(tmpdir) / "chart.png"
-                    evidence = collect_chart_evidence(chart_url, screenshot_path)
-                    report = extract_report_with_gemini(gemini_api_key, screenshot_path, evidence)
+                    evidence, screenshots = collect_chart_evidence(chart_url, Path(tmpdir))
+                    report = extract_report_with_gemini(gemini_api_key, screenshots, evidence)
 
-                print(f"Extracted report: {json.dumps(report)}")
+                print(f"Extracted report (attempt {attempts_this_window}): {json.dumps(report)}")
                 permalink = write_and_push_artifacts(report, repo_slug)
                 print(f"Pushed commit permalink: {permalink}")
 
@@ -305,6 +354,9 @@ def main() -> int:
                     print("Full marks achieved!")
                     set_github_output("continue", "false")
                     return 0
+                if result.get("pending") or result.get("review"):
+                    print("Server queued submission for review; stopping further attempts for this window.")
+                    window_locked = True
         except Exception as exc:
             print(f"Error during check/submit cycle: {exc}", file=sys.stderr)
 
