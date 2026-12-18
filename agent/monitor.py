@@ -151,7 +151,7 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
             }"""
         )
 
-        # Hover across canvas/svg elements to capture dynamic tooltips
+        # Hover across canvas/svg elements (including inside iframes) to capture dynamic tooltips
         box = page.evaluate(
             """() => {
                 const el = document.querySelector('canvas, svg, #chart, .chart');
@@ -160,6 +160,19 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
                 return { x: r.left, y: r.top, w: r.width, h: r.height };
             }"""
         )
+        if not box:
+            for frame in page.frames:
+                if frame == page.main_frame:
+                    continue
+                try:
+                    f_el = frame.frame_element()
+                    f_rect = f_el.bounding_box()
+                    if f_rect and f_rect["width"] > 20 and f_rect["height"] > 20:
+                        box = {"x": f_rect["x"], "y": f_rect["y"], "w": f_rect["width"], "h": f_rect["height"]}
+                        evidence["iframe_text"] = frame.evaluate("() => document.body ? document.body.innerText : ''")
+                        break
+                except Exception:
+                    pass
         if box and box["w"] > 20 and box["h"] > 20:
             seen_tips = set()
             base_bytes = base_path.read_bytes()
@@ -180,6 +193,21 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
                             evidence["tooltip_samples"].append(tip_str)
                     if len(hover_screenshots) < 32:
                         shot_path = screenshot_dir / f"hover_{len(hover_screenshots)}.png"
+                        shot_bytes = page.screenshot(path=str(shot_path))
+                        if shot_bytes != last_shot_bytes and shot_bytes != base_bytes:
+                            last_shot_bytes = shot_bytes
+                            hover_screenshots.append(shot_path)
+                        else:
+                            shot_path.unlink(missing_ok=True)
+            # Click-only tooltip fallback if hover yielded nothing new
+            if not evidence["tooltip_samples"] and len(hover_screenshots) <= 1:
+                hy = box["y"] + box["h"] * 0.6
+                for i in range(16):
+                    hx = box["x"] + (box["w"] * (i + 0.5)) / 16
+                    page.mouse.click(hx, hy)
+                    page.wait_for_timeout(80)
+                    if len(hover_screenshots) < 20:
+                        shot_path = screenshot_dir / f"click_{i}.png"
                         shot_bytes = page.screenshot(path=str(shot_path))
                         if shot_bytes != last_shot_bytes and shot_bytes != base_bytes:
                             last_shot_bytes = shot_bytes
