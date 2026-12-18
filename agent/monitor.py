@@ -187,6 +187,35 @@ def collect_chart_evidence(chart_url: str, screenshot_dir: Path) -> tuple[dict, 
                         else:
                             shot_path.unlink(missing_ok=True)
 
+        # Also hover directly over discrete SVG bars/points if present
+        svg_targets = page.locator("svg rect, svg circle")
+        svg_count = min(svg_targets.count(), 24)
+        if svg_count > 0:
+            seen_tips = set(evidence["tooltip_samples"])
+            base_bytes = base_path.read_bytes()
+            last_shot_bytes = hover_screenshots[-1].read_bytes() if hover_screenshots else base_bytes
+            for idx in range(svg_count):
+                try:
+                    svg_targets.nth(idx).hover(timeout=500, force=True)
+                    page.wait_for_timeout(50)
+                    cur_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                    if cur_text != base_text:
+                        diff_lines = [line for line in cur_text.splitlines() if line and line not in base_text]
+                        tip_str = " | ".join(diff_lines[:5])
+                        if tip_str and tip_str not in seen_tips:
+                            seen_tips.add(tip_str)
+                            evidence["tooltip_samples"].append(tip_str)
+                    if len(hover_screenshots) < 36:
+                        shot_path = screenshot_dir / f"svg_hover_{idx}.png"
+                        shot_bytes = page.screenshot(path=str(shot_path))
+                        if shot_bytes != last_shot_bytes and shot_bytes != base_bytes:
+                            last_shot_bytes = shot_bytes
+                            hover_screenshots.append(shot_path)
+                        else:
+                            shot_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         # Include stripped HTML snippet in case values are embedded in SVG/DOM attributes
         evidence["html_snippet"] = page.evaluate(
             """() => {
@@ -314,7 +343,7 @@ def write_and_push_artifacts(report: dict, repo_slug: str) -> str:
         "1. Polled the GA6 night-chart-status endpoint every 30 seconds.\n"
         "2. Once active, opened the interactive chart in headless Chromium via Playwright.\n"
         "3. Captured chart DOM/JS data, hover tooltips across the chart canvas/SVG, and a full-page screenshot.\n"
-        "4. Used Gemini (gemini-2.5-flash) structured JSON extraction to parse the assignment ID and whole-dollar revenue values.\n"
+        "4. Used Gemini structured JSON extraction to parse the assignment ID and whole-dollar revenue values.\n"
         "5. Published report.json, README.md, and extract.txt in a single commit and submitted the commit permalink.\n",
         encoding="utf-8",
     )
@@ -325,6 +354,7 @@ def write_and_push_artifacts(report: dict, repo_slug: str) -> str:
     has_changes = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root).returncode != 0
     if has_changes:
         subprocess.run(["git", "commit", "-m", "Submit night chart report"], cwd=root, check=True)
+        subprocess.run(["git", "pull", "--rebase", "origin", "main"], cwd=root, check=False)
         subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=root, check=True)
 
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode("utf-8").strip()
