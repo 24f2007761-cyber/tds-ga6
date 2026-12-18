@@ -2,5 +2,5 @@ Extraction Method:
 1. Polled the GA6 night-chart-status endpoint every 30 seconds.
 2. Once active, opened the interactive chart in headless Chromium via Playwright.
 3. Captured chart DOM/JS data, hover tooltips across the chart canvas/SVG, and a full-page screenshot.
-4. Used Gemini (gemini-2.5-flash) structured JSON extraction to parse the assignment ID and whole-dollar revenue values.
+4. Used Gemini structured JSON extraction to parse the assignment ID and whole-dollar revenue values.
 5. Published report.json, README.md, and extract.txt in a single commit and submitted the commit permalink.
